@@ -20,6 +20,7 @@ import random
 import logging
 import math
 import os
+import re
 import sys
 import cv2
 import shutil
@@ -70,10 +71,27 @@ def rand_log_normal(shape, loc=0., scale=1., device='cpu', dtype=torch.float32):
     return torch.distributions.Normal(loc, scale).icdf(u).exp()
 
 
+def rotation_matrix_to_euler_xyz(rotation: np.ndarray) -> tuple[float, float, float]:
+    """Convert a 3x3 rotation matrix to XYZ Euler angles in radians."""
+    sy = float(np.sqrt(rotation[0, 0] ** 2 + rotation[1, 0] ** 2))
+    singular = sy < 1e-6
+
+    if not singular:
+        x = float(np.arctan2(rotation[2, 1], rotation[2, 2]))
+        y = float(np.arctan2(-rotation[2, 0], sy))
+        z = float(np.arctan2(rotation[1, 0], rotation[0, 0]))
+    else:
+        x = float(np.arctan2(-rotation[1, 2], rotation[1, 1]))
+        y = float(np.arctan2(-rotation[2, 0], sy))
+        z = 0.0
+
+    return x, y, z
+
+
 class DummyDataset(Dataset):
     def __init__(self, base_folder: str,
                     width=1024, height=576,
-                      sample_frames=25, train=True, folders=None):
+                      sample_frames=25, train=True, folders=None, pose_root=None):
         """
         Args:
             channels (int): Number of channels, default is 3 for RGB.
@@ -86,9 +104,70 @@ class DummyDataset(Dataset):
         self.height = height
         self.sample_frames = sample_frames
         self.train = train # modifies __getitem__ behavior if True
+        self.pose_root = pose_root
 
     def __len__(self):
         return len(self.folders)
+
+    def _extract_zero_based_frame_index(self, frame_name: str, fallback_idx: int) -> int:
+        match = re.search(r"_frame_(\d+)", frame_name)
+        if match is not None:
+            return int(match.group(1)) - 1
+        return fallback_idx
+
+    def get_T(self, target_RT: np.ndarray, cond_RT: np.ndarray) -> torch.Tensor:
+        """Return a Zero123-style relative pose vector [rx, ry, rz, tx, ty, tz].
+
+        Both inputs are camera-to-world transforms. The result represents the
+        transform that maps the target frame into the conditioning frame.
+        """
+        rel_RT = np.linalg.inv(target_RT) @ cond_RT
+        rel_R = rel_RT[:3, :3]
+        rel_t = rel_RT[:3, 3]
+
+        rx, ry, rz = rotation_matrix_to_euler_xyz(rel_R)
+        tx, ty, tz = rel_t
+        return torch.tensor([rx, ry, rz, tx, ty, tz], dtype=torch.float32)
+
+    def _load_relative_pose_sequence(
+        self,
+        video_id: str,
+        selected_frames: list[str],
+        start_idx: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.pose_root is None:
+            raise ValueError("pose_root must be set to load relative pose values")
+
+        pose_path = os.path.join(self.pose_root, f"{video_id}.npz")
+        if not os.path.isfile(pose_path):
+            raise FileNotFoundError(f"Pose file not found for video '{video_id}': {pose_path}")
+
+        payload = np.load(pose_path, allow_pickle=True)
+        pose_matrices = payload["data"]
+        pose_indices = payload["inds"]
+        frame_indices = np.array(
+            [
+                self._extract_zero_based_frame_index(frame_name, start_idx + frame_offset)
+                for frame_offset, frame_name in enumerate(selected_frames)
+            ],
+            dtype=np.int64,
+        )
+
+        pose_lookup = {int(frame_idx): row_idx for row_idx, frame_idx in enumerate(pose_indices.tolist())}
+        missing_indices = [int(frame_idx) for frame_idx in frame_indices.tolist() if int(frame_idx) not in pose_lookup]
+        if missing_indices:
+            raise ValueError(
+                f"Pose indices {missing_indices} missing for video '{video_id}' in {pose_path}"
+            )
+
+        selected_pose_rows = [pose_lookup[int(frame_idx)] for frame_idx in frame_indices.tolist()]
+        selected_pose_matrices = pose_matrices[selected_pose_rows]
+        cond_pose = selected_pose_matrices[0]
+        relative_pose_values = torch.stack(
+            [self.get_T(target_pose, cond_pose) for target_pose in selected_pose_matrices],
+            dim=0,
+        )
+        return relative_pose_values, torch.from_numpy(frame_indices)
 
     def __getitem__(self, idx):
         """
@@ -150,9 +229,18 @@ class DummyDataset(Dataset):
                 # Re-raise so the DataLoader still surfaces the error
                 raise
 
-        pixel_values = random_horizontal_roll(pixel_values)
+        #pixel_values = random_horizontal_roll(pixel_values)
+        sample = {'pixel_values': pixel_values}
 
-        return {'pixel_values': pixel_values}
+        if self.pose_root is not None:
+            relative_pose_values, pose_frame_indices = self._load_relative_pose_sequence(
+                chosen_folder, selected_frames, start_idx
+            )
+            sample["relative_pose_values"] = relative_pose_values
+            sample["pose_frame_indices"] = pose_frame_indices
+            sample["video_id"] = chosen_folder
+
+        return sample
 
 # resizing utils
 # TODO: clean up later
@@ -378,6 +466,12 @@ def parse_args():
         "--base_folder",
         required=True,
         type=str,
+    )
+    parser.add_argument(
+        "--pose_root",
+        type=str,
+        default=None,
+        help="Optional directory containing per-video pose files named <video_id>.npz.",
     )
     parser.add_argument(
         "--pretrained_model_name_or_path",
@@ -662,6 +756,7 @@ def get_dataloader(base_folder,
                    height,
                    num_frames,
                    per_gpu_batch_size,
+                   pose_root=None,
                    ):
     train_folders = get_split_folders(base_folder, "train")
     val_folders = get_split_folders(base_folder, "val")
@@ -673,6 +768,7 @@ def get_dataloader(base_folder,
         height=height,
         sample_frames=num_frames,
         train=train,
+        pose_root=pose_root,
     )
 
     if train:
@@ -781,6 +877,13 @@ def main():
         low_cpu_mem_usage=True,
         variant="fp16"
     )
+    # Project each 6D relative pose vector into the same token space used by the
+    # image conditioning embedding so we can concatenate pose tokens directly.
+    pose_projector = torch.nn.Sequential(
+        torch.nn.Linear(6, image_encoder.config.projection_dim),
+        torch.nn.SiLU(),
+        torch.nn.Linear(image_encoder.config.projection_dim, image_encoder.config.projection_dim),
+    )
     _log("Loaded image_encoder, vae, unet from pretrained checkpoint")
 
     # Freeze vae and image_encoder
@@ -799,6 +902,7 @@ def main():
     # Move image_encoder and vae to gpu and cast to weight_dtype
     image_encoder.to(accelerator.device, dtype=weight_dtype)
     vae.to(accelerator.device, dtype=weight_dtype)
+    pose_projector.to(accelerator.device, dtype=weight_dtype)
     _log("Moved image_encoder and vae to device and cast to weight_dtype")
 
 
@@ -829,7 +933,10 @@ def main():
                 ema_unet.save_pretrained(os.path.join(output_dir, "unet_ema"))
 
             for i, model in enumerate(models):
-                model.save_pretrained(os.path.join(output_dir, "unet"))
+                if isinstance(model, UNetSpatioTemporalConditionModel):
+                    model.save_pretrained(os.path.join(output_dir, "unet"))
+                else:
+                    torch.save(model.state_dict(), os.path.join(output_dir, "pose_projector.pt"))
 
                 # make sure to pop weight so that corresponding model is not saved again
                 weights.pop()
@@ -846,13 +953,15 @@ def main():
                 # pop models so that they are not loaded again
                 model = models.pop()
 
-                # load diffusers style into model
-                load_model = UNetSpatioTemporalConditionModel.from_pretrained(
-                    input_dir, subfolder="unet")
-                model.register_to_config(**load_model.config)
-
-                model.load_state_dict(load_model.state_dict())
-                del load_model
+                if isinstance(model, UNetSpatioTemporalConditionModel):
+                    # load diffusers style into model
+                    load_model = UNetSpatioTemporalConditionModel.from_pretrained(
+                        input_dir, subfolder="unet")
+                    model.register_to_config(**load_model.config)
+                    model.load_state_dict(load_model.state_dict())
+                    del load_model
+                else:
+                    model.load_state_dict(torch.load(os.path.join(input_dir, "pose_projector.pt"), map_location="cpu"))
 
         accelerator.register_save_state_pre_hook(save_model_hook)
         accelerator.register_load_state_pre_hook(load_model_hook)
@@ -893,6 +1002,11 @@ def main():
             param.requires_grad = True
         else:
             param.requires_grad = False
+    # Keep pose conditioning minimal: only train a small projection from 6D pose
+    # vectors into the existing conditioning token space.
+    for param in pose_projector.parameters():
+        param.requires_grad = True
+        parameters_list.append(param)
     optimizer = optimizer_cls(
         parameters_list,
         lr=args.learning_rate,
@@ -933,6 +1047,7 @@ def main():
         width=args.width,
         height=args.height,
         sample_frames=args.num_frames,
+        pose_root=args.pose_root,
     )
     train_dataloader = torch.utils.data.DataLoader(
         train_dataset,
@@ -966,8 +1081,8 @@ def main():
 
     # Prepare everything with our `accelerator`.
     _log("Before accelerator.prepare()")
-    unet, optimizer, lr_scheduler, train_dataloader = accelerator.prepare(
-        unet, optimizer, lr_scheduler, train_dataloader
+    unet, pose_projector, optimizer, lr_scheduler, train_dataloader = accelerator.prepare(
+        unet, pose_projector, optimizer, lr_scheduler, train_dataloader
     )
     _log("After accelerator.prepare()")
 
@@ -977,6 +1092,8 @@ def main():
     # attribute handling for models using DDP
     if isinstance(unet, (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel)):
         unet = unet.module
+    if isinstance(pose_projector, (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel)):
+        pose_projector = pose_projector.module
 
     # We need to recalculate our total training steps as the size of the training dataloader may have changed.
     num_update_steps_per_epoch = math.ceil(
@@ -1108,9 +1225,12 @@ def main():
             if do_log:
                 _log(f"Starting step {step} (epoch {epoch})")
 
-            with accelerator.accumulate(unet):
+            with accelerator.accumulate(unet, pose_projector):
                 # first, convert images to latent space.
                 pixel_values = batch["pixel_values"].to(weight_dtype).to(
+                    accelerator.device, non_blocking=True
+                )
+                relative_pose_values = batch["relative_pose_values"].to(weight_dtype).to(
                     accelerator.device, non_blocking=True
                 )
                 if do_log:
@@ -1146,6 +1266,9 @@ def main():
                 # Get the text embedding for conditioning.
                 encoder_hidden_states = encode_image(
                     pixel_values[:, 0, :, :, :].float())
+                # Match Zero123-style pose conditioning with minimal surgery:
+                # project one 6D pose per output frame into the existing token space.
+                pose_tokens = pose_projector(relative_pose_values)
 
                 # Here I input a fixed numerical value for 'motion_bucket_id', which is not reasonable.
                 # However, I am unable to fully align with the calculation method of the motion score,
@@ -1169,8 +1292,15 @@ def main():
                     prompt_mask = prompt_mask.reshape(bsz, 1, 1)
                     # Final text conditioning.
                     null_conditioning = torch.zeros_like(encoder_hidden_states)
-                    encoder_hidden_states = torch.where(
+                    image_conditioning_tokens = torch.where(
                         prompt_mask, null_conditioning.unsqueeze(1), encoder_hidden_states.unsqueeze(1))
+                    # Drop pose tokens together with the image conditioning token so
+                    # classifier-free guidance sees a fully unconditioned branch.
+                    pose_tokens = torch.where(
+                        prompt_mask,
+                        torch.zeros_like(pose_tokens),
+                        pose_tokens,
+                    )
                     # Sample masks for the original images.
                     image_mask_dtype = conditional_latents.dtype
                     image_mask = 1 - (
@@ -1181,6 +1311,11 @@ def main():
                     image_mask = image_mask.reshape(bsz, 1, 1, 1)
                     # Final image conditioning.
                     conditional_latents = image_mask * conditional_latents
+                else:
+                    image_conditioning_tokens = encoder_hidden_states.unsqueeze(1)
+
+                # Concatenate the reference-image token with one pose token per frame.
+                encoder_hidden_states = torch.cat([image_conditioning_tokens, pose_tokens], dim=1)
 
                 # Concatenate the `conditional_latents` with the `noisy_latents`.
                 conditional_latents = conditional_latents.unsqueeze(
