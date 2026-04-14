@@ -87,7 +87,6 @@ def rotation_matrix_to_euler_xyz(rotation: np.ndarray) -> tuple[float, float, fl
 
     return x, y, z
 
-
 class DummyDataset(Dataset):
     def __init__(self, base_folder: str,
                     width=1024, height=576,
@@ -1168,6 +1167,104 @@ def main():
         add_time_ids = torch.tensor([add_time_ids], dtype=dtype)
         add_time_ids = add_time_ids.repeat(batch_size, 1)
         return add_time_ids
+    
+    def _prepare_validation_conditioning(
+        reference_image_tensor,
+        relative_pose_values,
+        noise_aug_strength,
+        motion_bucket_id,
+        fps,
+    ):
+        # reference_image_tensor: (1, 3, H, W) in [-1, 1]
+        # relative_pose_values: (1, num_frames, 6)
+        encoder_hidden_states = encode_image(reference_image_tensor.float())
+        image_conditioning_tokens = encoder_hidden_states.unsqueeze(1)
+
+        pose_tokens = pose_projector(
+            relative_pose_values.to(device=accelerator.device, dtype=weight_dtype)
+        )
+
+        encoder_hidden_states = torch.cat(
+            [image_conditioning_tokens, pose_tokens], dim=1
+        )
+
+        added_time_ids = _get_add_time_ids(
+            fps,
+            motion_bucket_id,
+            noise_aug_strength,
+            encoder_hidden_states.dtype,
+            batch_size=1,
+        ).to(accelerator.device)
+
+        return encoder_hidden_states, added_time_ids
+
+    @torch.no_grad()
+    def run_pose_conditioned_validation_sample(
+        pipeline,
+        reference_image,
+        relative_pose_values,
+        num_frames,
+        height,
+        width,
+        noise_aug_strength=0.02,
+        motion_bucket_id=127,
+        fps=10,
+        num_inference_steps=25,
+    ):
+        # PIL -> tensor in [-1, 1]
+        ref_np = np.array(reference_image.convert("RGB").resize((width, height)))
+        ref_tensor = torch.from_numpy(ref_np).permute(2, 0, 1).float() / 127.5 - 1.0
+        ref_tensor = ref_tensor.unsqueeze(0).to(accelerator.device, dtype=weight_dtype)
+
+        encoder_hidden_states, added_time_ids = _prepare_validation_conditioning(
+            ref_tensor,
+            relative_pose_values,
+            noise_aug_strength=noise_aug_strength,
+            motion_bucket_id=motion_bucket_id,
+            fps=fps,
+        )
+
+        cond_pixels = ref_tensor[:, None, :, :, :]
+        cond_pixels = cond_pixels + noise_aug_strength * torch.randn_like(cond_pixels)
+        conditional_latents = tensor_to_vae_latent(cond_pixels, vae)[:, 0]
+        conditional_latents = conditional_latents / vae.config.scaling_factor
+        conditional_latents = conditional_latents.unsqueeze(1).repeat(1, num_frames, 1, 1, 1)
+
+        scheduler = pipeline.scheduler
+        scheduler.set_timesteps(num_inference_steps, device=accelerator.device)
+
+        num_channels_latents = vae.config.latent_channels
+        latents = pipeline.prepare_latents(
+            batch_size=1,
+            num_frames=num_frames,
+            num_channels_latents=num_channels_latents,
+            height=height,
+            width=width,
+            dtype=weight_dtype,
+            device=accelerator.device,
+            generator=None,
+            latents=None,
+        )
+
+        for t in scheduler.timesteps:
+            latent_model_input = scheduler.scale_model_input(latents, t)
+            latent_model_input = torch.cat([latent_model_input, conditional_latents], dim=2)
+
+            timestep = t.expand(latents.shape[0]) if t.ndim == 0 else t
+
+            noise_pred = unet(
+                latent_model_input,
+                timestep,
+                encoder_hidden_states,
+                added_time_ids=added_time_ids,
+            ).sample
+
+            latents = scheduler.step(noise_pred, t, latents).prev_sample
+
+        latents = latents / vae.config.scaling_factor
+        frames = pipeline.decode_latents(latents, num_frames=num_frames)
+        frames = pipeline.image_processor.postprocess_video(frames, output_type="pil")[0]
+        return frames
 
     # Potentially load in the weights and states from a previous save
     if args.resume_from_checkpoint:
@@ -1448,19 +1545,25 @@ def main():
                             with circular_panorama_padding(pipeline.unet, pipeline.vae):
                                 for val_img_idx in range(args.num_validation_images):
                                     num_frames = args.num_frames
-                                    video_frames = pipeline(
-                                        image=load_image('101083_frame_001.png').resize((args.width, args.height)),
+                                    reference_image = load_image("101083_frame_001.png").resize((args.width, args.height))
+
+                                    # Minimal placeholder pose trajectory for now:
+                                    # first frame is identity relative pose, rest repeat or come from a loaded sequence.
+                                    relative_pose_values = torch.zeros(
+                                        1, num_frames, 6, device=accelerator.device, dtype=weight_dtype
+                                    )
+
+                                    video_frames = run_pose_conditioned_validation_sample(
+                                        pipeline=pipeline,
+                                        reference_image=reference_image,
+                                        relative_pose_values=relative_pose_values,
+                                        num_frames=num_frames,
                                         height=args.height,
                                         width=args.width,
-                                        num_frames=num_frames,
-                                        decode_chunk_size=8,
+                                        noise_aug_strength=0.02,
                                         motion_bucket_id=127,
                                         fps=10,
-                                        noise_aug_strength=0.02,
-                                        # generator=generator,
-                                        # callback_on_step_end=callback_on_step_end,
-                                        # callback_on_step_end_tensor_inputs=callback_on_step_end_tensor_inputs,
-                                    ).frames[0]
+                                    )
 
                                     out_file = os.path.join(
                                         val_save_dir,
