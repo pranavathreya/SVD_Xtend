@@ -1048,12 +1048,24 @@ def main():
         sample_frames=args.num_frames,
         pose_root=args.pose_root,
     )
+
+    validation_dataset = DummyDataset(
+        args.base_folder,
+        folders=val_folders,
+        width=args.width,
+        height=args.height,
+        sample_frames=args.num_frames,
+        train=False,
+        pose_root=args.pose_root,
+    )
+    
     train_dataloader = torch.utils.data.DataLoader(
         train_dataset,
         batch_size=args.per_gpu_batch_size,
         num_workers=args.num_workers,
         shuffle=True,
     )
+
     _log(
         f"Created DataLoader (train_folders={len(train_folders):,}, "
         f"val_folders={len(val_folders):,}, batch_size={args.per_gpu_batch_size}, "
@@ -1197,6 +1209,44 @@ def main():
         ).to(accelerator.device)
 
         return encoder_hidden_states, added_time_ids
+
+    def _load_validation_clip_with_relative_poses(
+        dataset: DummyDataset,
+        video_id: str,
+        num_frames: int,
+        width: int,
+        height: int,
+        start_idx: int = 0,
+    ):
+        folder_path = os.path.join(dataset.base_folder, video_id)
+        frames = sorted(os.listdir(folder_path))
+
+        if len(frames) < num_frames:
+            raise ValueError(
+                f"Validation video '{video_id}' has only {len(frames)} frames, but num_frames={num_frames}."
+            )
+
+        selected_frames = frames[start_idx:start_idx + num_frames]
+        if len(selected_frames) < num_frames:
+            raise ValueError(
+                f"Validation clip for '{video_id}' from start_idx={start_idx} is too short."
+            )
+
+        reference_image_path = os.path.join(folder_path, selected_frames[0])
+        reference_image = load_image(reference_image_path).resize((width, height))
+
+        relative_pose_values, pose_frame_indices = dataset._load_relative_pose_sequence(
+            video_id=video_id,
+            selected_frames=selected_frames,
+            start_idx=start_idx,
+        )
+
+        return {
+            "reference_image": reference_image,
+            "relative_pose_values": relative_pose_values.unsqueeze(0),  # (1, num_frames, 6)
+            "pose_frame_indices": pose_frame_indices,
+            "selected_frames": selected_frames,
+        }
 
     @torch.no_grad()
     def run_pose_conditioned_validation_sample(
@@ -1545,12 +1595,21 @@ def main():
                             with circular_panorama_padding(pipeline.unet, pipeline.vae):
                                 for val_img_idx in range(args.num_validation_images):
                                     num_frames = args.num_frames
-                                    reference_image = load_image("101083_frame_001.png").resize((args.width, args.height))
+                                    video_id = val_folders[val_img_idx % len(val_folders)]
 
-                                    # Minimal placeholder pose trajectory for now:
-                                    # first frame is identity relative pose, rest repeat or come from a loaded sequence.
-                                    relative_pose_values = torch.zeros(
-                                        1, num_frames, 6, device=accelerator.device, dtype=weight_dtype
+                                    val_sample = _load_validation_clip_with_relative_poses(
+                                        dataset=validation_dataset,
+                                        video_id=video_id,
+                                        num_frames=num_frames,
+                                        width=args.width,
+                                        height=args.height,
+                                        start_idx=0,
+                                    )
+
+                                    reference_image = val_sample["reference_image"]
+                                    relative_pose_values = val_sample["relative_pose_values"].to(
+                                        device=accelerator.device,
+                                        dtype=weight_dtype,
                                     )
 
                                     video_frames = run_pose_conditioned_validation_sample(
