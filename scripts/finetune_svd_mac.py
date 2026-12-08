@@ -1,4 +1,4 @@
-"""Fine-tune the pretrained SVD UNet output layer on grouped WEB360 clips."""
+"""Fine-tune selected SVD UNet layers on grouped WEB360 clips."""
 
 import argparse
 import csv
@@ -17,18 +17,23 @@ from diffusers import StableVideoDiffusionPipeline
 
 from split_web360 import split_dataset
 
-WIDTH, HEIGHT, FRAMES, FPS = 256, 128, 8, 8
+FRAMES, FPS = 8, 8
+PRESETS = {
+    "smoke": ((256, 128), 10, 5, 2),
+    "probe": ((512, 256), 4, 2, 2),
+    "pilot": ((512, 256), 40, 20, 4),
+}
 SEED = 123
 
 
-def select_clips(audit):
+def select_clips(audit, train_count, validation_count):
     with (audit / "split_manifest.csv").open(newline="") as source:
         manifest = list(csv.DictReader(source))
     expected = [{key: str(value) for key, value in row.items()} for row in split_dataset(audit)]
     if manifest != expected:
         raise ValueError("Manifest differs from the audited group split.")
     selected = {}
-    for split, count in (("train", 10), ("validation", 2)):
+    for split, count in (("train", train_count), ("validation", validation_count)):
         seen = set()
         selected[split] = []
         rows = sorted(
@@ -47,15 +52,16 @@ def select_clips(audit):
     return selected
 
 
-def load_clip(audit, clip):
+def load_clip(audit, clip, size):
+    width, height = size
     source = audit / "WEB360" / "videos_512x1024x100" / f"{clip}.mp4"
     raw = subprocess.check_output([
         "ffmpeg", "-v", "error", "-nostdin", "-i", str(source), "-map", "0:v:0",
-        "-vf", f"fps={FPS},scale={WIDTH}:{HEIGHT}:flags=lanczos",
+        "-vf", f"fps={FPS},scale={width}:{height}:flags=lanczos",
         "-frames:v", str(FRAMES), "-pix_fmt", "rgb24", "-threads:v", "1",
         "-f", "rawvideo", "pipe:1",
     ])
-    return np.frombuffer(raw, dtype=np.uint8).reshape(FRAMES, HEIGHT, WIDTH, 3).copy()
+    return np.frombuffer(raw, dtype=np.uint8).reshape(FRAMES, height, width, 3).copy()
 
 
 @torch.no_grad()
@@ -85,21 +91,45 @@ def loss_for(unet, example):
     return ((denoised - target).square() * (1 + sigma.square()) / sigma.square()).mean()
 
 
+def target_layers(unet, target):
+    if target == "output":
+        return unet.conv_out
+    blocks = [
+        block for name, container in unet.named_modules()
+        if name.endswith("temporal_transformer_blocks")
+        for block in container
+    ]
+    if not blocks:
+        raise ValueError("The UNet has no temporal_transformer_blocks.")
+    return torch.nn.ModuleList(blocks)
+
+
+def temporal_fp32_inputs(module, inputs, kwargs):
+    return (inputs[0].float(), *inputs[1:]), {
+        key: value.float() if isinstance(value, torch.Tensor) and value.is_floating_point() else value
+        for key, value in kwargs.items()
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit", type=Path, default=Path("downloads/web360-audit"))
     parser.add_argument("--model", type=Path, default=Path("downloads/svd-base"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--phase", choices=("start", "resume", "verify"), required=True)
+    parser.add_argument("--preset", choices=PRESETS, default="smoke")
+    parser.add_argument("--target", choices=("output", "temporal"), default="output")
     args = parser.parse_args()
+    size, total_steps, checkpoint_step, validation_count = PRESETS[args.preset]
     if not torch.backends.mps.is_available():
         parser.error("PyTorch cannot access the Metal MPS device.")
     if args.phase == "start":
         args.output.mkdir(parents=True, exist_ok=False)
-    state_path = args.output / "checkpoint-5.pt"
+    state_path = args.output / f"checkpoint-{checkpoint_step}.pt"
     report_path = args.output / "results.json"
-    weights_path = args.output / "unet_conv_out.safetensors"
-    clips = select_clips(args.audit)
+    weights_name = "unet_temporal.safetensors" if args.target == "temporal" else "unet_conv_out.safetensors"
+    weights_path = args.output / weights_name
+    clips = select_clips(args.audit, total_steps, validation_count)
     started = time.monotonic()
     print(f"Training clips {clips['train']}; validation clips {clips['validation']}", flush=True)
     torch.manual_seed(SEED)
@@ -107,16 +137,26 @@ def main():
         args.model, dtype=torch.float16, variant="fp16", local_files_only=True
     ).to("mps")
     pipe.unet.requires_grad_(False).eval()
-    head = pipe.unet.conv_out
+    head = target_layers(pipe.unet, args.target)
     if args.phase == "verify":
-        verify_generation(pipe, head, clips["validation"][0], args, report_path, weights_path)
+        if args.preset == "pilot":
+            compare_pilot(pipe, head, clips["validation"], size, args, report_path, weights_path)
+        else:
+            verify_generation(pipe, head, clips["validation"][0], size, args, report_path, weights_path)
         return
 
     pipe.vae.float().eval()
     head.float().requires_grad_(True)
-    head.register_forward_pre_hook(lambda module, inputs: (inputs[0].float(),))
+    if args.target == "temporal":
+        pipe.unet.enable_gradient_checkpointing()
+        for block in head:
+            block.register_forward_pre_hook(temporal_fp32_inputs, with_kwargs=True)
+            block.register_forward_hook(lambda module, inputs, output: output.half())
+    else:
+        head.register_forward_pre_hook(lambda module, inputs: (inputs[0].float(),))
+    print(f"Optimizing {sum(p.numel() for p in head.parameters()):,} {args.target} parameters", flush=True)
     optimizer = torch.optim.AdamW(head.parameters(), lr=1e-5, fused=False, foreach=False)
-    validation_frames = {clip: load_clip(args.audit, clip) for clip in clips["validation"]}
+    validation_frames = {clip: load_clip(args.audit, clip, size) for clip in clips["validation"]}
     validation = {
         clip: prepare(pipe, frames, SEED + 100 + i)
         for i, (clip, frames) in enumerate(validation_frames.items())
@@ -136,20 +176,23 @@ def main():
         steps = []
     else:
         checkpoint = torch.load(state_path, map_location="cpu", weights_only=True)
-        if checkpoint["clips"] != clips or checkpoint["step"] != 5:
+        if (checkpoint["clips"] != clips or checkpoint["step"] != checkpoint_step
+                or checkpoint.get("preset", "smoke") != args.preset
+                or checkpoint.get("target", "output") != args.target):
             raise ValueError("Checkpoint does not match the selected clips or expected resume step.")
         head.load_state_dict(checkpoint["head"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         torch.set_rng_state(checkpoint["cpu_rng"])
         torch.mps.set_rng_state(checkpoint["mps_rng"])
         before, original, steps = (checkpoint[key] for key in ("before", "original", "steps"))
-        print(f"Resumed at step 5 with optimizer and RNG state restored (PID {os.getpid()})", flush=True)
+        del checkpoint
+        print(f"Resumed at step {checkpoint_step} with optimizer and RNG state restored (PID {os.getpid()})", flush=True)
 
-    stop = 5 if args.phase == "start" else 10
+    stop = checkpoint_step if args.phase == "start" else total_steps
     for i in range(len(steps), stop):
         clip = clips["train"][i]
         step_start = time.monotonic()
-        example = prepare(pipe, load_clip(args.audit, clip), SEED + i)
+        example = prepare(pipe, load_clip(args.audit, clip, size), SEED + i)
         optimizer.zero_grad(set_to_none=True)
         loss = loss_for(pipe.unet, example)
         loss.backward()
@@ -169,23 +212,24 @@ def main():
     trained = {key: value.detach().cpu().contiguous() for key, value in head.state_dict().items()}
     if args.phase == "start":
         torch.save({
-            "step": 5, "clips": clips, "head": trained, "optimizer": optimizer.state_dict(),
+            "step": checkpoint_step, "preset": args.preset, "target": args.target, "clips": clips, "head": trained, "optimizer": optimizer.state_dict(),
             "cpu_rng": torch.get_rng_state(), "mps_rng": torch.mps.get_rng_state(),
             "before": before, "original": original, "steps": steps,
         }, state_path)
-        print(f"Saved step 5 checkpoint (PID {os.getpid()})", flush=True)
+        print(f"Saved step {checkpoint_step} (PID {os.getpid()})", flush=True)
         return
 
     after = assess()
     delta = sum((trained[key] - original[key]).square().sum().item() for key in trained) ** 0.5
     if not delta or not np.isfinite(delta):
-        raise FloatingPointError("The output layer did not receive a usable update.")
+        raise FloatingPointError("The selected layers did not receive a usable update.")
     save_file(trained, weights_path)
     summary = {
         "clips": clips, "validation_before": before, "validation_after": after, "steps": steps,
         "trainable_parameters": sum(parameter.numel() for parameter in head.parameters()),
-        "parameter_delta_l2": delta, "resume_from_step": 5,
-        "width": WIDTH, "height": HEIGHT, "frames": FRAMES, "fps": FPS, "seed": SEED,
+        "parameter_delta_l2": delta, "resume_from_step": checkpoint_step, "preset": args.preset,
+        "target": args.target, "weights_file": weights_name,
+        "width": size[0], "height": size[1], "frames": FRAMES, "fps": FPS, "seed": SEED,
         "recommended_mps_working_set_bytes": torch.mps.recommended_max_memory(),
         "resume_phase_seconds": time.monotonic() - started,
     }
@@ -202,25 +246,59 @@ def diagnostic_scores(frames):
     }
 
 
-def verify_generation(pipe, head, clip, args, report_path, weights_path):
+def generate(pipe, image, size, steps):
+    width, height = size
+    output = pipe(
+        image, width=width, height=height, num_frames=FRAMES, fps=FPS,
+        num_inference_steps=steps, decode_chunk_size=2, generator=torch.Generator().manual_seed(SEED),
+        max_guidance_scale=1.0, output_type="np",
+    ).frames[0]
+    if output.shape != (FRAMES, height, width, 3) or not np.isfinite(output).all():
+        raise FloatingPointError("Invalid generated frames.")
+    return (output.clip(0, 1) * 255).round().astype(np.uint8)
+
+
+def save_gif(path, frames):
+    images = [Image.fromarray(frame) for frame in frames]
+    images[0].save(path, save_all=True, append_images=images[1:], duration=125, loop=0)
+
+
+def compare_pilot(pipe, head, clips, size, args, report_path, weights_path):
+    originals = {key: value.detach().cpu().clone() for key, value in head.state_dict().items()}
+    tuned = load_file(weights_path)
+    comparison = {}
+    for clip in clips:
+        reference = load_clip(args.audit, clip, size)
+        image = Image.fromarray(reference[0])
+        head.load_state_dict(originals)
+        base = generate(pipe, image, size, 16)
+        head.load_state_dict(tuned)
+        adapted = generate(pipe, image, size, 16)
+        variants = {"reference": reference, "static": np.repeat(reference[:1], FRAMES, axis=0),
+                    "base": base, "tuned": adapted}
+        comparison[clip] = {}
+        for label, frames in variants.items():
+            save_gif(args.output / f"{clip}-{label}.gif", frames)
+            scores = diagnostic_scores(frames / 255)
+            scores["paired_reference_l1"] = float(
+                np.abs(frames.astype(np.float32) - reference).mean() / 255
+            )
+            comparison[clip][label] = scores
+    report = json.loads(report_path.read_text())
+    report.update({"comparison": comparison, "inference_steps": 16})
+    report_path.write_text(json.dumps(report, indent=2) + "\n")
+
+
+def verify_generation(pipe, head, clip, size, args, report_path, weights_path):
     head.load_state_dict(load_file(weights_path))
-    reference = load_clip(args.audit, clip)
+    reference = load_clip(args.audit, clip, size)
     image = Image.fromarray(reference[0])
     image.save(args.output / f"{clip}-conditioning.png")
     trials = []
     for label in ("tuned", "repeat"):
-        output = pipe(
-            image, width=WIDTH, height=HEIGHT, num_frames=FRAMES, fps=FPS,
-            num_inference_steps=8, decode_chunk_size=2, generator=torch.Generator().manual_seed(SEED),
-            max_guidance_scale=1.0, output_type="np",
-        ).frames[0]
-        if output.shape != (FRAMES, HEIGHT, WIDTH, 3) or not np.isfinite(output).all():
-            raise FloatingPointError(f"Invalid generated frames for {label}.")
-        frames = (output.clip(0, 1) * 255).round().astype(np.uint8)
+        frames = generate(pipe, image, size, 8)
         trials.append(frames)
-        images = [Image.fromarray(frame) for frame in frames]
-        images[0].save(args.output / f"{clip}-{label}.gif", save_all=True,
-                       append_images=images[1:], duration=125, loop=0)
+        save_gif(args.output / f"{clip}-{label}.gif", frames)
     if not np.array_equal(*trials):
         raise RuntimeError("Fixed-seed generations differ at 8-bit RGB precision.")
     # Controlled perturbations isolate the seam and temporal diagnostics.
