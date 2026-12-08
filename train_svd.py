@@ -16,6 +16,8 @@
 
 """Script to fine-tune Stable Video Diffusion."""
 import argparse
+import json
+import time
 import random
 import logging
 import math
@@ -545,6 +547,14 @@ def parse_args():
         help="For distributed training: local_rank",
     )
     parser.add_argument(
+        "--trainable_target", choices=("temporal", "output"), default="temporal",
+        help="Train temporal transformer blocks or only the final UNet convolution.",
+    )
+    parser.add_argument(
+        "--pilot_metrics", action="store_true",
+        help="Record synchronized CUDA update timing, peak memory and checkpoint timing.",
+    )
+    parser.add_argument(
         "--checkpointing_steps",
         type=int,
         default=500,
@@ -798,9 +808,12 @@ def main():
 
     parameters_list = []
 
-    # Customize the parameters that need to be trained; if necessary, you can uncomment them yourself.
     for name, param in unet.named_parameters():
-        if 'temporal_transformer_block' in name:
+        selected = (
+            "temporal_transformer_block" in name
+            if args.trainable_target == "temporal" else name.startswith("conv_out.")
+        )
+        if selected:
             parameters_list.append(param)
             param.requires_grad = True
         else:
@@ -831,6 +844,8 @@ def main():
     args.global_batch_size = args.per_gpu_batch_size * accelerator.num_processes
 
     train_dataset = DummyDataset(args.base_folder, width=args.width, height=args.height, sample_frames=args.num_frames)
+    if args.pilot_metrics:
+        train_dataset.folders.sort()
     sampler = RandomSampler(train_dataset)
     train_dataloader = torch.utils.data.DataLoader(
         train_dataset,
@@ -985,6 +1000,14 @@ def main():
     progress_bar = tqdm(range(global_step, args.max_train_steps),
                         disable=not accelerator.is_local_main_process)
     progress_bar.set_description("Steps")
+
+    record_pilot = args.pilot_metrics and accelerator.is_main_process
+    if args.pilot_metrics and (accelerator.num_processes != 1 or accelerator.device.type != "cuda"):
+        raise ValueError("--pilot_metrics requires a single CUDA process.")
+    if record_pilot:
+        pilot_metrics_path = Path(args.output_dir) / "pilot-steps.jsonl"
+        torch.cuda.reset_peak_memory_stats(accelerator.device)
+        update_started = time.monotonic()
 
     for epoch in range(first_epoch, args.num_train_epochs):
         unet.train()
@@ -1143,6 +1166,15 @@ def main():
                 progress_bar.update(1)
                 global_step += 1
                 accelerator.log({"train_loss": train_loss}, step=global_step)
+                if record_pilot:
+                    torch.cuda.synchronize(accelerator.device)
+                    step_metrics = {
+                        "step": global_step,
+                        "train_loss": train_loss,
+                        "update_seconds": time.monotonic() - update_started,
+                        "peak_allocated_bytes": torch.cuda.max_memory_allocated(accelerator.device),
+                        "peak_reserved_bytes": torch.cuda.max_memory_reserved(accelerator.device),
+                    }
                 train_loss = 0.0
 
                 if accelerator.is_main_process:
@@ -1175,7 +1207,11 @@ def main():
 
                         save_path = os.path.join(
                             args.output_dir, f"checkpoint-{global_step}")
+                        if record_pilot:
+                            checkpoint_started = time.monotonic()
                         accelerator.save_state(save_path)
+                        if record_pilot:
+                            step_metrics["checkpoint_seconds"] = time.monotonic() - checkpoint_started
                         logger.info(f"Saved state to {save_path}")
                     # sample images!
                     if not args.skip_inline_validation and (
@@ -1243,6 +1279,11 @@ def main():
 
                         del pipeline
                         torch.cuda.empty_cache()
+
+                if record_pilot:
+                    with pilot_metrics_path.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(step_metrics) + "\n")
+                    update_started = time.monotonic()
 
             logs = {"step_loss": loss.detach().item(
             ), "lr": lr_scheduler.get_last_lr()[0]}
