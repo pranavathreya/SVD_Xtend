@@ -359,6 +359,16 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--skip_inline_validation",
+        action="store_true",
+        help="Skip training-time generation when validation is run separately.",
+    )
+    parser.add_argument(
+        "--check_finite",
+        action="store_true",
+        help="Fail on non-finite loss or gradients during a smoke test.",
+    )
+    parser.add_argument(
         "--output_dir",
         type=str,
         default="./outputs",
@@ -1091,6 +1101,8 @@ def main():
                     dim=1,
                 )
                 loss = loss.mean()
+                if args.check_finite and not torch.isfinite(loss).item():
+                    raise FloatingPointError(f"Non-finite loss at optimizer step {global_step + 1}")
 
                 # Gather the losses across all processes for logging (if we use distributed training).
                 avg_loss = accelerator.gather(
@@ -1105,6 +1117,17 @@ def main():
                     _log("After backward")
                 # if accelerator.sync_gradients:
                 #     accelerator.clip_grad_norm_(unet.parameters(), args.max_grad_norm)
+                if args.check_finite and accelerator.sync_gradients:
+                    accelerator.unscale_gradients(optimizer)
+                    grad_norm = torch.linalg.vector_norm(torch.stack([
+                        torch.linalg.vector_norm(p.grad.detach(), dtype=torch.float32)
+                        for p in unet.parameters() if p.grad is not None
+                    ]))
+                    if not torch.isfinite(grad_norm).item():
+                        raise FloatingPointError(
+                            f"Non-finite gradient norm at optimizer step {global_step + 1}"
+                        )
+                    logger.info(f"Step {global_step + 1}: loss={loss.item():.6g}, gradient norm={grad_norm.item():.6g}")
                 optimizer.step()
                 if do_log:
                     _log("After optimizer.step()")
@@ -1155,7 +1178,7 @@ def main():
                         accelerator.save_state(save_path)
                         logger.info(f"Saved state to {save_path}")
                     # sample images!
-                    if (
+                    if not args.skip_inline_validation and (
                         (global_step % args.validation_steps == 0)
                         or (global_step == 1)
                     ):

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WEB360 overlap review</title>
+<style>
+:root { color-scheme: dark; font: 15px system-ui, sans-serif; color: #e6edf3; background: #11161c; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+header, aside, main { padding: 18px; }
+header { border-bottom: 1px solid #303944; display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+h1, h2, p { margin: 0; }
+h1 { font-size: 1.35rem; }
+h2 { font-size: 1.05rem; }
+small, #metrics, #message, #progress { color: #aab7c5; }
+.layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); }
+aside { border-right: 1px solid #303944; height: calc(100vh - 62px); overflow: auto; }
+main { display: grid; gap: 16px; align-content: start; }
+.controls, .pair-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pair-heading { justify-content: space-between; }
+button, select, input { font: inherit; }
+button, select { background: #222b35; color: inherit; border: 1px solid #465464; border-radius: 6px; padding: 7px 10px; }
+button { cursor: pointer; }
+button:hover:not(:disabled), button[aria-pressed="true"], button[aria-current="true"] { background: #264764; border-color: #63afe9; }
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #8ccaff; outline-offset: 2px; }
+#pairs { display: grid; gap: 5px; margin-top: 12px; }
+#pairs button { display: flex; justify-content: space-between; gap: 5px; text-align: left; font-variant-numeric: tabular-nums; }
+#pairs button span:last-child { color: #aec7d8; }
+.videos { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+figure { margin: 0; min-width: 0; }
+figcaption { padding: 8px 0; display: flex; justify-content: space-between; align-items: baseline; }
+.stage { background: #070a0d; aspect-ratio: 2 / 1; position: relative; }
+video, canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+canvas { position: absolute; inset: 0; pointer-events: none; }
+[hidden] { display: none !important; }
+.timeline { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+#seek { flex: 1; min-width: 120px; }
+#times { font-variant-numeric: tabular-nums; }
+#matches { display: flex; gap: 5px; flex-wrap: wrap; }
+#matches button { font-size: .82rem; }
+@media (max-width: 760px) {
+  .layout { grid-template-columns: 1fr; }
+  aside { height: 180px; border-right: 0; border-bottom: 1px solid #303944; }
+}
+</style>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><h1>WEB360 overlap review</h1><span id="progress"></span></header>
+<div class="layout">
+  <aside aria-label="Candidate pairs">
+    <div class="controls">
+      <label for="filter">Show</label>
+      <select id="filter"><option value="all">All pairs</option><option value="unreviewed">Unreviewed</option><option value="overlap">Overlap</option><option value="distinct">Distinct</option><option value="unsure">Unsure</option></select>
+    </div>
+    <nav id="pairs" aria-label="Clip pairs"></nav>
+  </aside>
+  <main>
+    <div class="pair-heading">
+      <div><h2 id="title">Loading candidate pairs…</h2><p id="metrics"></p></div>
+      <div class="controls"><button id="previous" type="button">Previous</button><button id="next" type="button">Next</button></div>
+    </div>
+    <div class="videos">
+      <figure><figcaption><span id="label-a">Clip A</span><small id="time-a"></small></figcaption>
+        <div class="stage"><video id="a" muted playsinline preload="metadata" aria-labelledby="label-a"></video><canvas id="yaw-view" width="1024" height="512" hidden aria-hidden="true"></canvas></div>
+      </figure>
+      <figure><figcaption><span id="label-b">Clip B</span><small id="time-b"></small></figcaption>
+        <div class="stage"><video id="b" muted playsinline preload="metadata" aria-labelledby="label-b"></video></div>
+      </figure>
+    </div>
+    <div class="timeline">
+      <button id="play" type="button" disabled>Play both</button>
+      <input id="seek" aria-label="Position in matched playback window" type="range" min="0" max="0" step=".01" value="0" disabled>
+      <button id="alignment" type="button" aria-pressed="true">Time offset</button>
+      <button id="yaw" type="button" aria-pressed="false">Yaw correction</button>
+    </div>
+    <div><h2>Matched samples</h2><p><small>Jump to the reported times in clips A and B.</small></p><div id="matches"></div></div>
+    <div class="controls" id="verdicts" aria-label="Review decision">
+      <button data-verdict="overlap" type="button">Overlap</button>
+      <button data-verdict="distinct" type="button">Distinct</button>
+      <button data-verdict="unsure" type="button">Unsure</button>
+      <button data-verdict="" type="button">Clear</button>
+      <button id="export" type="button">Export decisions</button>
+    </div>
+    <p id="message" role="status"></p>
+  </main>
+</div>
+</body>
+</html>
