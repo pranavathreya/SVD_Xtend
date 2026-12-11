@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from safetensors.torch import load_file, save_file
 import torch
 from diffusers import StableVideoDiffusionPipeline
 
+from panorama_padding import circular_panorama_padding
 from split_web360 import split_dataset
 
 FRAMES, FPS = 8, 8
@@ -246,13 +248,15 @@ def diagnostic_scores(frames):
     }
 
 
-def generate(pipe, image, size, steps):
+def generate(pipe, image, size, steps, *, wrap_padding=False):
     width, height = size
-    output = pipe(
-        image, width=width, height=height, num_frames=FRAMES, fps=FPS,
-        num_inference_steps=steps, decode_chunk_size=2, generator=torch.Generator().manual_seed(SEED),
-        max_guidance_scale=1.0, output_type="np",
-    ).frames[0]
+    padding = circular_panorama_padding(pipe.unet, pipe.vae) if wrap_padding else nullcontext()
+    with padding:
+        output = pipe(
+            image, width=width, height=height, num_frames=FRAMES, fps=FPS,
+            num_inference_steps=steps, decode_chunk_size=2, generator=torch.Generator().manual_seed(SEED),
+            max_guidance_scale=1.0, output_type="np",
+        ).frames[0]
     if output.shape != (FRAMES, height, width, 3) or not np.isfinite(output).all():
         raise FloatingPointError("Invalid generated frames.")
     return (output.clip(0, 1) * 255).round().astype(np.uint8)
