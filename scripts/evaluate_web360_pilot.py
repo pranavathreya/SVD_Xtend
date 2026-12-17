@@ -31,11 +31,15 @@ def prepare(pipe, frames, seed, fps):
     return model_input, (0.25 * sigma.log()).reshape(1), embedding, time_ids, noisy, target, sigma, denom
 
 
-def loss_for(unet, example):
+def denoising_loss(unet, example):
     model_input, timestep, embedding, time_ids, noisy, target, sigma, denom = example
     predicted = unet(model_input, timestep, encoder_hidden_states=embedding, added_time_ids=time_ids).sample.float()
     denoised = noisy / denom.square() - predicted * sigma / denom
-    loss = ((denoised - target).square() * (1 + sigma.square()) / sigma.square()).mean().item()
+    return ((denoised - target).square() * (1 + sigma.square()) / sigma.square()).mean()
+
+
+def loss_for(unet, example):
+    loss = denoising_loss(unet, example).item()
     if not np.isfinite(loss):
         raise FloatingPointError("Non-finite held-out denoising loss.")
     return loss
