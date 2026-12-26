@@ -24,7 +24,8 @@ EPOCHS = 3
 ACCUMULATION = 4
 LEARNING_RATE = 1e-5
 SPLIT_COUNTS = {"train": 1435, "validation": 339, "test": 340}
-GENERATION = {"width": WIDTH, "height": HEIGHT, "frames": FRAMES, "fps": FPS, "seed": SEED}
+DEFAULT_SIZE = (WIDTH, HEIGHT)
+LEGACY_REVISION = "56861db38a37dc11acb9d48d417ebfa9fb016ab9"
 
 
 def epoch_windows(clips, epoch, limit):
@@ -34,7 +35,8 @@ def epoch_windows(clips, epoch, limit):
             for index, clip in enumerate(order[:limit])]
 
 
-def read_window(source, seed=None):
+def read_window(source, seed=None, *, size=DEFAULT_SIZE):
+    width, height = size
     start = 0
     if seed is not None:
         duration = float(subprocess.check_output([
@@ -47,13 +49,13 @@ def read_window(source, seed=None):
         start = random.Random(seed).randrange(count - FRAMES + 1)
     raw = subprocess.check_output([
         "ffmpeg", "-v", "error", "-nostdin", "-i", str(source), "-map", "0:v:0",
-        "-vf", f"fps={FPS},trim=start_frame={start},scale={WIDTH}:{HEIGHT}:flags=lanczos",
+        "-vf", f"fps={FPS},trim=start_frame={start},scale={width}:{height}:flags=lanczos",
         "-frames:v", str(FRAMES), "-pix_fmt", "rgb24", "-threads:v", "1",
         "-f", "rawvideo", "pipe:1",
     ])
-    if len(raw) != FRAMES * HEIGHT * WIDTH * 3:
+    if len(raw) != FRAMES * height * width * 3:
         raise ValueError(f"{source} yielded fewer than {FRAMES} frames at offset {start}.")
-    return np.frombuffer(raw, dtype=np.uint8).reshape(FRAMES, HEIGHT, WIDTH, 3).copy(), start
+    return np.frombuffer(raw, dtype=np.uint8).reshape(FRAMES, height, width, 3).copy(), start
 
 
 def load_pipeline(model):
@@ -104,7 +106,7 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def train_epoch(pipe, parameters, optimizer, videos, windows, epoch, updates, log_path):
+def train_epoch(pipe, parameters, optimizer, videos, windows, epoch, updates, log_path, *, size):
     torch.cuda.reset_peak_memory_stats()
     with log_path.open("w", buffering=1) as log:
         for first in range(0, len(windows), ACCUMULATION):
@@ -113,7 +115,7 @@ def train_epoch(pipe, parameters, optimizer, videos, windows, epoch, updates, lo
             started = time.monotonic()
             records = []
             for clip, seed in batch:
-                frames, start = read_window(videos / f"{clip}.mp4", seed)
+                frames, start = read_window(videos / f"{clip}.mp4", seed, size=size)
                 loss = denoising_loss(pipe.unet, prepare(pipe, frames, seed, FPS))
                 value = loss.detach().item()
                 if not math.isfinite(value):
@@ -141,22 +143,46 @@ def train_epoch(pipe, parameters, optimizer, videos, windows, epoch, updates, lo
     return updates
 
 
+def validation_targets(output, size):
+    if size == DEFAULT_SIZE:
+        return [(output, size)]
+    return [(output / "native", size), (output / "common-512x256", DEFAULT_SIZE)]
+
+
 @torch.no_grad()
-def validate(pipe, model, parameters, videos, clips, output):
-    started = time.monotonic()
-    output.mkdir(exist_ok=True)
-    references = {clip: read_window(videos / f"{clip}.mp4")[0] for clip in clips}
-    losses = {clip: loss_for(pipe.unet, prepare(pipe, frames, SEED + 100 + i, FPS))
-              for i, (clip, frames) in enumerate(references.items())}
+def validate(pipe, model, parameters, videos, clips, output, *, size):
+    pending = [(folder, shape) for folder, shape in validation_targets(output, size)
+               if not (folder / "metrics.json").is_file()]
+    if not pending:
+        return
+
     torch.cuda.empty_cache()
     inference = load_pipeline(model)
     inference.unet.load_state_dict({name: p.detach() for name, p in parameters.items()}, strict=False)
-    previews = {clip: save_variant(output, clip, "tuned", generate(inference, frames, GENERATION), frames, FPS)
-                for clip, frames in references.items()}
-    torch.cuda.synchronize()
-    write_json(output / "metrics.json", {
-        "losses": losses, "previews": previews, "seconds": time.monotonic() - started,
-    })
+    for folder, (width, height) in pending:
+        started = time.monotonic()
+        folder.mkdir(parents=True, exist_ok=True)
+        settings = {"width": width, "height": height, "frames": FRAMES, "fps": FPS, "seed": SEED}
+        losses, previews = {}, {}
+        for index, clip in enumerate(clips):
+            frames, _ = read_window(videos / f"{clip}.mp4", size=(width, height))
+            losses[clip] = loss_for(pipe.unet, prepare(pipe, frames, SEED + 100 + index, FPS))
+            previews[clip] = save_variant(folder, clip, "tuned", generate(inference, frames, settings), frames, FPS)
+        torch.cuda.synchronize()
+        write_json(folder / "metrics.json", {
+            "losses": losses, "previews": previews, "seconds": time.monotonic() - started, **settings,
+        })
+        print(f"Validation saved at {width}x{height}: {folder}", flush=True)
+
+
+def check_resume_config(saved, current):
+    if (saved.get("revision") == LEGACY_REVISION and "target_epochs" not in saved
+            and current["target_epochs"] == EPOCHS
+            and (current["width"], current["height"]) == DEFAULT_SIZE):
+        saved = {**saved, "revision": current["revision"], "target_epochs": EPOCHS}
+    if saved != current:
+        changed = sorted(key for key in saved.keys() | current.keys() if saved.get(key) != current.get(key))
+        raise ValueError(f"Resume configuration differs for: {', '.join(changed)}.")
 
 
 def run(args):
@@ -177,20 +203,22 @@ def run(args):
             raise ValueError(f"Missing or empty input: {path}")
 
     windows_per_epoch = 7 if args.preflight else len(train)
-    epochs = 2 if args.preflight else EPOCHS
+    size = (args.width, args.height)
+    epochs = 2 if args.preflight else args.epochs
     updates_per_epoch = math.ceil(windows_per_epoch / ACCUMULATION)
     config = {
         "revision": args.revision, "image": args.image, "model": str(args.model.resolve()),
         "audit": str(args.audit.resolve()), "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
-        "epochs": epochs, "windows_per_epoch": windows_per_epoch, "validation_clips": validation,
-        "gradient_accumulation": ACCUMULATION, "learning_rate": LEARNING_RATE, **GENERATION,
+        "epochs": epochs, "target_epochs": args.epochs, "windows_per_epoch": windows_per_epoch,
+        "validation_clips": validation,
+        "gradient_accumulation": ACCUMULATION, "learning_rate": LEARNING_RATE,
+        "width": args.width, "height": args.height, "frames": FRAMES, "fps": FPS, "seed": SEED,
     }
     config_path = args.output / "run.json"
     completed = updates = 0
     if args.resume:
-        if json.loads(config_path.read_text()) != config:
-            raise ValueError("Resume configuration differs from the original run.")
-        checkpoints = sorted(args.output.glob("epoch-*.pt"))
+        check_resume_config(json.loads(config_path.read_text()), config)
+        checkpoints = sorted(args.output.glob("epoch-*.pt"), key=lambda path: int(path.stem.split("-")[-1]))
         if not checkpoints:
             raise ValueError("No epoch checkpoint found to resume.")
         checkpoint = checkpoints[-1]
@@ -221,8 +249,9 @@ def run(args):
     if not args.preflight or args.resume:
         validation_root = args.output / "validation"
         validation_root.mkdir(exist_ok=True)
-        if completed and not args.preflight and not (validation_root / f"epoch-{completed:02d}" / "metrics.json").is_file():
-            validate(pipe, args.model, parameters, videos, validation, validation_root / f"epoch-{completed:02d}")
+        if completed and (not args.preflight or completed == epochs):
+            validate(pipe, args.model, parameters, videos, validation,
+                     validation_root / f"epoch-{completed:02d}", size=size)
 
     # A preflight deliberately crosses an epoch boundary in two separate jobs.
     stop = (2 if args.resume else 1) if args.preflight else epochs
@@ -231,7 +260,7 @@ def run(args):
         print(f"Starting epoch {epoch} at clip {windows[0][0]} with seed {windows[0][1]}.", flush=True)
         updates = train_epoch(
             pipe, parameters, optimizer, videos, windows, epoch, updates,
-            args.output / f"epoch-{epoch:02d}-updates.jsonl",
+            args.output / f"epoch-{epoch:02d}-updates.jsonl", size=size,
         )
         started = time.monotonic()
         atomic_save(args.output / f"epoch-{epoch:02d}.pt", {
@@ -242,7 +271,8 @@ def run(args):
         })
         print(f"Epoch {epoch} checkpoint saved in {time.monotonic() - started:.1f}s.", flush=True)
         if not args.preflight or args.resume:
-            validate(pipe, args.model, parameters, videos, validation, validation_root / f"epoch-{epoch:02d}")
+            validate(pipe, args.model, parameters, videos, validation,
+                     validation_root / f"epoch-{epoch:02d}", size=size)
 
 
 def main():
@@ -251,9 +281,16 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--image", required=True)
+    parser.add_argument("--width", type=int, default=WIDTH)
+    parser.add_argument("--height", type=int, default=HEIGHT)
+    parser.add_argument("--epochs", type=int, default=EPOCHS)
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    if args.epochs < 1:
+        parser.error("--epochs must be positive.")
+    if any(dimension < 8 or dimension % 8 for dimension in (args.width, args.height)):
+        parser.error("--width and --height must be positive multiples of 8.")
     if not torch.cuda.is_available():
         parser.error("This trainer needs a CUDA GPU.")
     args.output.mkdir(parents=True, exist_ok=True)

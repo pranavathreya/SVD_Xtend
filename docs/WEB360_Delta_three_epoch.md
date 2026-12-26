@@ -56,3 +56,48 @@ validation loss and previews for the four Mac review clips. The
 checkpoint stores weights for the trainable blocks and requires the pinned
 base model to reconstruct the full pipeline. The four-clip review and
 the separate frozen 64-group comparison use those checkpoints.
+
+## One-epoch resolution comparison
+
+Fetch and check out `dev/web360-delta-high-res`. Use the SIF, model and
+audit exports above. Set a fresh output directory for the 1024 × 512
+preflight and submit both phases on the authorized GPU allocation.
+Slurm starts the resume phase only after the first job succeeds.
+
+```bash
+export WEB360_RUN_DIR="/work/hdd/bdxf/$USER/web360-cuda-1024-preflight"
+RESOLUTION_ARGS=(--width 1024 --height 512 --epochs 1)
+trial=$(sbatch --parsable --account=bjhw-delta-gpu --time=00:30:00 \
+    train_web360_delta.slurm --preflight "${RESOLUTION_ARGS[@]}") &&
+trial_resume=$(sbatch --parsable --account=bjhw-delta-gpu --time=00:30:00 \
+    --dependency="afterok:${trial%%;*}" --kill-on-invalid-dep=yes \
+    train_web360_delta.slurm --preflight --resume "${RESOLUTION_ARGS[@]}") &&
+printf 'Preflight %s, preflight resume %s\n' "$trial" "$trial_resume"
+```
+
+Both jobs should complete with exit code zero. Verify updates 3 and 4 in
+the resume log and both `validation/epoch-02/native/metrics.json` and
+`validation/epoch-02/common-512x256/metrics.json`. Use the preflight
+update logs to estimate seconds per window and peak GPU memory. If the
+GPU runs out of memory, repeat the preflight on a higher-memory GPU with
+the same trainer arguments and a fresh output directory.
+
+After the preflights pass, request enough wall time for 1,435 windows
+plus startup, checkpoint and both validation passes. The launcher
+defaults to four hours. Submit the full epoch from the pretrained model
+into a new directory.
+
+```bash
+export WEB360_RUN_DIR="/work/hdd/bdxf/$USER/web360-cuda-1024-one-epoch"
+sbatch --account=bjhw-delta-gpu train_web360_delta.slurm \
+    --width 1024 --height 512 --epochs 1
+```
+
+Use the native 1024 × 512 previews to inspect detail and panorama seams.
+Compare the common-resolution metrics and GIFs at
+`validation/epoch-01/common-512x256/` with
+`web360-cuda-mac-matched-bjhw/validation/epoch-01/` under your HDD work
+directory. The existing baseline was evaluated at 512 × 256 with the
+same four clips, loss seeds, generation settings, and no added wrap
+padding. If resuming a trial or full run, provide the original resolution
+and epoch arguments.
